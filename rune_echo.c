@@ -106,7 +106,8 @@ static RuneCommandResult echo_command(GameMap *map, const char *args,
     map->echo_progress = 0;
     map->echo_trial_active = 1;
     set_message(message, message_size,
-                "The Echo rune listens. Follow the local clue with movement.");
+                "Echo trial started. Follow the nearby clue backward, one "
+                "tile per direction; a wrong step resets it.");
     return RUNE_CMD_HANDLED;
 }
 
@@ -151,7 +152,8 @@ static void echo_after_move(GameMap *map, int dx, int dy,
     if (direction != expected) {
         map->echo_progress = 0;
         set_message(message, message_size,
-                    "Wrong step. The Echo resets; begin the sequence again.");
+                    "Wrong step. Echo progress reset; follow the clue's "
+                    "backward directions.");
         return;
     }
 
@@ -160,12 +162,13 @@ static void echo_after_move(GameMap *map, int dx, int dy,
         map->echo_trial_active = 0;
         map->echo_route_open = 1;
         set_message(message, message_size,
-                    "The Echo completes. A hidden route opens nearby.");
+                    "Echo complete. The sealed wall north of the rune opens; "
+                    "enter the hidden chamber.");
         return;
     }
 
     if (message != NULL && message_size > 0) {
-        (void)snprintf(message, message_size, "The Echo answers: %d of %d.",
+        (void)snprintf(message, message_size, "Echo steps: %d of %d correct.",
                        map->echo_progress, map->echo_sequence_length);
     }
 }

@@ -1,5 +1,5 @@
-#ifndef POTHIK_RUNES_H
-#define POTHIK_RUNES_H
+#ifndef VOBOGHURE_RUNES_H
+#define VOBOGHURE_RUNES_H
 
 #include "map.h"
 

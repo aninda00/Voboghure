@@ -1,2 +1,10 @@
-/pothik
+/voboghure
+/voboghure.sav
+/voboghure.sav.tmp
+/tests/test_ulto
+/tests/test_save
+/tests/test_save.sav
+/tests/test_save.sav.tmp
+/tests/test_save_v1.sav
+/tests/test_exploration
 *.o

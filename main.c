@@ -2,6 +2,7 @@
 
 #include "map.h"
 #include "runes.h"
+#include "save.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -13,12 +14,17 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
-#define MIN_COLUMNS 56
-#define MIN_ROWS 34
+#define MIN_COLUMNS 20
+#define MIN_ROWS 10
 #define MAP_TOP_ROW 5
 #define COMMAND_MAX 64
+#define VIEWPORT_WIDTH_MAX 79
+#define VIEWPORT_HEIGHT_MAX 29
+#define WANDER_INTERVAL_MS 180
+#define ZOOM_LEVEL_MAX 3
 
 typedef enum {
     OVERLAY_NONE,
@@ -26,6 +32,13 @@ typedef enum {
     OVERLAY_TREE,
     OVERLAY_HELP
 } Overlay;
+
+typedef enum {
+    MOVE_BLOCKED,
+    MOVE_MAP_CHANGED,
+    MOVE_VIEWPORT_CHANGED,
+    MOVE_STEP_COMPLETED
+} MoveResult;
 
 static struct termios original_terminal;
 static int terminal_configured;
@@ -36,10 +49,18 @@ static int command_entry;
 static char command_buffer[COMMAND_MAX];
 static size_t command_length;
 static Overlay overlay;
-static char message[160] = "Wander freely. Every marked edge leads somewhere.";
+static char message[160] =
+    "Your steps leave traces. Return to old paths and keep wandering.";
 static int terminal_columns;
 static int terminal_rows;
 static int map_left_column;
+static int viewport_left;
+static int viewport_top;
+static int viewport_width;
+static int viewport_height;
+static GameMap *viewport_map;
+static int zoom_scale = 1;
+static int wander_active;
 
 static int write_all(const char *text, size_t length)
 {
@@ -89,7 +110,7 @@ static int configure_terminal(void)
     struct termios raw;
 
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-        fprintf(stderr, "Pothik needs to run in a terminal.\n");
+        fprintf(stderr, "Voboghure needs to run in a terminal.\n");
         return -1;
     }
     if (tcgetattr(STDIN_FILENO, &original_terminal) == -1) {
@@ -160,10 +181,67 @@ static void move_cursor(int row, int column)
 
 static int terminal_is_large_enough(void)
 {
-    return terminal_columns >= current_map->width + 2 &&
-           terminal_columns >= MIN_COLUMNS &&
-           terminal_rows >= current_map->height + 9 &&
-           terminal_rows >= MIN_ROWS;
+    return terminal_columns >= MIN_COLUMNS && terminal_rows >= MIN_ROWS;
+}
+
+static void update_viewport(void)
+{
+    viewport_width = (terminal_columns - 2) / zoom_scale;
+    viewport_height = (terminal_rows - MAP_TOP_ROW - 2) / zoom_scale;
+    if (viewport_width > VIEWPORT_WIDTH_MAX) {
+        viewport_width = VIEWPORT_WIDTH_MAX;
+    }
+    if (viewport_height > VIEWPORT_HEIGHT_MAX) {
+        viewport_height = VIEWPORT_HEIGHT_MAX;
+    }
+    if (viewport_width > current_map->width) {
+        viewport_width = current_map->width;
+    }
+    if (viewport_height > current_map->height) {
+        viewport_height = current_map->height;
+    }
+    if (viewport_width < 1) {
+        viewport_width = 1;
+    }
+    if (viewport_height < 1) {
+        viewport_height = 1;
+    }
+
+    if (viewport_map != current_map) {
+        viewport_left = current_map->player_x - viewport_width / 2;
+        viewport_top = current_map->player_y - viewport_height / 2;
+        viewport_map = current_map;
+    } else {
+        int horizontal_margin = viewport_width >= 5 ? 2 : 0;
+        int vertical_margin = viewport_height >= 5 ? 2 : 0;
+        if (current_map->player_x < viewport_left + horizontal_margin) {
+            viewport_left = current_map->player_x - horizontal_margin;
+        } else if (current_map->player_x >=
+                   viewport_left + viewport_width - horizontal_margin) {
+            viewport_left = current_map->player_x - viewport_width +
+                            horizontal_margin + 1;
+        }
+        if (current_map->player_y < viewport_top + vertical_margin) {
+            viewport_top = current_map->player_y - vertical_margin;
+        } else if (current_map->player_y >=
+                   viewport_top + viewport_height - vertical_margin) {
+            viewport_top = current_map->player_y - viewport_height +
+                           vertical_margin + 1;
+        }
+    }
+
+    if (viewport_left < 0) {
+        viewport_left = 0;
+    } else if (viewport_left > current_map->width - viewport_width) {
+        viewport_left = current_map->width - viewport_width;
+    }
+    if (viewport_top < 0) {
+        viewport_top = 0;
+    } else if (viewport_top > current_map->height - viewport_height) {
+        viewport_top = current_map->height - viewport_height;
+    }
+    map_left_column =
+        (terminal_columns - viewport_width * zoom_scale) / 2 + 1;
 }
 
 static void draw_text_row(int row, const char *text)
@@ -203,67 +281,111 @@ static const char *portal_glyph(char side)
     }
 }
 
+static void draw_scaled_cell(int x, int y, const char *glyph,
+                             const char *foreground,
+                             const char *background)
+{
+    int center = zoom_scale / 2;
+    int row = MAP_TOP_ROW + (y - viewport_top) * zoom_scale;
+    int column = map_left_column + (x - viewport_left) * zoom_scale;
+
+    for (int dy = 0; dy < zoom_scale; dy++) {
+        move_cursor(row + dy, column);
+        if (foreground != NULL) {
+            fputs(foreground, stdout);
+        }
+        if (background != NULL) {
+            fputs(background, stdout);
+        }
+        for (int dx = 0; dx < zoom_scale; dx++) {
+            if (glyph != NULL && dy == center && dx == center) {
+                fputs(glyph, stdout);
+            } else {
+                putchar(' ');
+            }
+        }
+        fputs("\033[0m", stdout);
+    }
+}
+
 static void draw_cell(int x, int y)
 {
+    const char *glyph = NULL;
+    const char *foreground = NULL;
+    const char *background = NULL;
+    char glyph_buffer[2];
     char tile;
 
-    if (!terminal_is_large_enough()) {
+    if (!terminal_is_large_enough() ||
+        x < viewport_left || x >= viewport_left + viewport_width ||
+        y < viewport_top || y >= viewport_top + viewport_height) {
         return;
     }
 
-    move_cursor(MAP_TOP_ROW + y, map_left_column + x);
     if (current_map->player_x == x && current_map->player_y == y) {
-        printf("\033[1;36m●\033[0m");
-        return;
-    }
-    tile = runes_effective_tile(current_map, x, y, current_map->tiles[y][x]);
-    if (tile == 'w') {
-        printf("\033[103m \033[0m");
-        return;
-    }
-    if (tile == '#') {
-        int boundary = y == 0 || y == current_map->height - 1 ||
-                       x == 0 || x == current_map->width - 1;
-        printf("%s \033[0m", theme_wall_color(current_map, boundary));
-        return;
-    }
-    if (!current_map->rune_found &&
-        current_map->rune_x == x && current_map->rune_y == y) {
-        printf("\033[1;35mᚱ\033[0m");
-        return;
-    }
-    if (!current_map->gate_open &&
-        current_map->gate_x == x && current_map->gate_y == y) {
-        printf("\033[1;31m+\033[0m");
-        return;
-    }
-    if (current_map->weigh_placed &&
-        current_map->weigh_scale_x == x && current_map->weigh_scale_y == y &&
-        current_map->weigh_item_index >= 0 &&
-        current_map->weigh_item_index < current_map->item_count) {
-        printf("\033[1;33m%c\033[0m",
-               current_map->items[current_map->weigh_item_index].glyph);
-        return;
-    }
-    for (int i = 0; i < current_map->item_count; i++) {
-        MapItem *item = &current_map->items[i];
-        if (!item->collected && !item->placed &&
-            item->x == x && item->y == y) {
-            printf("\033[1;33m%c\033[0m", item->glyph);
-            return;
+        glyph = "●";
+        foreground = "\033[1;36m";
+    } else {
+        tile = runes_effective_tile(current_map, x, y,
+                                    current_map->tiles[y][x]);
+        if (tile == 'w') {
+            background = "\033[103m";
+        } else if (tile == '#') {
+            int boundary = y == 0 || y == current_map->height - 1 ||
+                           x == 0 || x == current_map->width - 1;
+            background = theme_wall_color(current_map, boundary);
+        } else if (!current_map->rune_found &&
+                   current_map->rune_x == x && current_map->rune_y == y) {
+            glyph = "ᚱ";
+            foreground = "\033[1;35m";
+        } else if (!current_map->gate_open &&
+                   current_map->gate_x == x && current_map->gate_y == y) {
+            glyph = "+";
+            foreground = "\033[1;31m";
+        } else if (current_map->weigh_placed &&
+                   current_map->weigh_scale_x == x &&
+                   current_map->weigh_scale_y == y &&
+                   current_map->weigh_item_index >= 0 &&
+                   current_map->weigh_item_index < current_map->item_count) {
+            glyph_buffer[0] =
+                current_map->items[current_map->weigh_item_index].glyph;
+            glyph_buffer[1] = '\0';
+            glyph = glyph_buffer;
+            foreground = "\033[1;33m";
+        } else {
+            for (int i = 0; i < current_map->item_count; i++) {
+                MapItem *item = &current_map->items[i];
+                if (!item->collected && !item->placed &&
+                    item->x == x && item->y == y) {
+                    glyph_buffer[0] = item->glyph;
+                    glyph_buffer[1] = '\0';
+                    glyph = glyph_buffer;
+                    foreground = "\033[1;33m";
+                    break;
+                }
+            }
+        }
+        if (glyph == NULL) {
+            int portal_index = map_portal_at(current_map, x, y);
+            if (portal_index >= 0) {
+                if (map_portal_target_exists(current_map, portal_index)) {
+                    glyph = portal_glyph(
+                        current_map->portals[portal_index].side);
+                } else {
+                    glyph = "▣";
+                }
+                foreground = "\033[1;37m";
+            } else if (tile == '=') {
+                glyph = "=";
+                foreground = "\033[1;33m";
+            } else if (current_map->trail[y][x] > 0) {
+                glyph = "·";
+                foreground = current_map->trail[y][x] >= 3
+                                 ? "\033[1;36m" : "\033[2;36m";
+            }
         }
     }
-    int portal_index = map_portal_at(current_map, x, y);
-    if (portal_index >= 0) {
-        printf("\033[1;37m%s\033[0m",
-               portal_glyph(current_map->portals[portal_index].side));
-        return;
-    }
-    if (tile == '=') {
-        printf("\033[1;33m=\033[0m");
-    } else {
-        putchar(' ');
-    }
+    draw_scaled_cell(x, y, glyph, foreground, background);
 }
 
 static void draw_hud(void)
@@ -271,7 +393,7 @@ static void draw_hud(void)
     char text[512];
 
     if (terminal_columns < MIN_COLUMNS || terminal_rows < MIN_ROWS) {
-        draw_text_row(1, "Pothik - The Wandering Dot");
+        draw_text_row(1, "Voboghure - The Wandering Dot");
         snprintf(text, sizeof(text), "Enlarge terminal to at least %dx%d.",
                  MIN_COLUMNS, MIN_ROWS);
         draw_text_row(3, text);
@@ -279,13 +401,15 @@ static void draw_hud(void)
         return;
     }
 
-    snprintf(text, sizeof(text), "Pothik - The Wandering Dot");
+    snprintf(text, sizeof(text), "Voboghure - The Wandering Dot");
     draw_text_row(1, text);
     snprintf(text, sizeof(text), "%s  [%s]  %s%s",
              current_map->title, current_map->address, current_map->theme,
              current_map->layout_reversed ? " | reversed" : "");
     draw_text_row(2, text);
-    draw_text_row(3, "Arrows/WASD move | /help for commands | Q quit");
+    snprintf(text, sizeof(text),
+             "WASD/arrows move | +/- zoom | /wander | /help | Q quit");
+    draw_text_row(3, text);
     if (command_entry) {
         snprintf(text, sizeof(text), "Command> /%s_", command_buffer);
     } else {
@@ -305,10 +429,12 @@ static void draw_hud(void)
     size_t used = (size_t)snprintf(text, sizeof(text), "Links: ");
     for (int i = 0; i < current_map->portal_count; i++) {
         MapPortal *portal = &current_map->portals[i];
-        int written = snprintf(text + used, sizeof(text) - used, "%s%c>%s",
+        int written = snprintf(text + used, sizeof(text) - used, "%s%c>%s%s",
                                i == 0 ? "" : " | ",
                                (char)tolower((unsigned char)portal->side),
-                               portal->target);
+                               portal->target,
+                               map_portal_target_exists(current_map, i)
+                                   ? "" : " (sealed)");
         if (written < 0 || (size_t)written >= sizeof(text) - used) {
             break;
         }
@@ -330,7 +456,7 @@ static int map_is_last_sibling(GameMap **maps, size_t count, size_t index)
     const char *address = maps[index]->address;
     const char *separator = strrchr(address, '.');
     if (separator == NULL) {
-        return 1;
+        return MOVE_MAP_CHANGED;
     }
 
     size_t parent_length = (size_t)(separator - address);
@@ -368,6 +494,11 @@ static size_t inventory_count(void)
                 count++;
             }
         }
+        for (int j = 0; j < map->secret_count; j++) {
+            if (map->secrets[j].discovered) {
+                count++;
+            }
+        }
     }
     return count;
 }
@@ -378,14 +509,14 @@ static void draw_overlay(void)
     int row = 5;
 
     if (terminal_columns < 20 || terminal_rows < 10) {
-        draw_text_row(1, "Pothik - command view");
+        draw_text_row(1, "Voboghure - command view");
         draw_text_row(3, "Enlarge terminal to at least 20x10.");
         fflush(stdout);
         return;
     }
 
     if (overlay == OVERLAY_INVENTORY) {
-        snprintf(text, sizeof(text), "Pothik - Inventory");
+        snprintf(text, sizeof(text), "Voboghure - Inventory");
         draw_text_row(1, text);
         snprintf(text, sizeof(text), "Collected items: %zu", inventory_count());
         draw_text_row(3, text);
@@ -409,6 +540,20 @@ static void draw_overlay(void)
                              item->glyph, item->description, map->address);
                     draw_text_row(row++, text);
                 }
+                for (int j = 0; j < map->secret_count; j++) {
+                    MapSecret *secret = &map->secrets[j];
+                    if (!secret->discovered) {
+                        continue;
+                    }
+                    if (row >= terminal_rows - 2) {
+                        truncated = 1;
+                        break;
+                    }
+                    snprintf(text, sizeof(text), "%c  %s  [%s]",
+                             secret->glyph, secret->description,
+                             map->address);
+                    draw_text_row(row++, text);
+                }
             }
             if (truncated) {
                 draw_text_row(row, "...more items are not shown.");
@@ -420,7 +565,7 @@ static void draw_overlay(void)
         GameMap **maps = malloc(count * sizeof(*maps));
         if (maps == NULL && count > 0) {
             snprintf(message, sizeof(message), "Could not allocate map tree.");
-            draw_text_row(1, "Pothik - World Tree");
+            draw_text_row(1, "Voboghure - World Tree");
             draw_text_row(3, message);
             draw_text_row(terminal_rows - 1, "Esc or /close to return to the map.");
             return;
@@ -429,7 +574,7 @@ static void draw_overlay(void)
             maps[i] = map_cached_at(i);
         }
         qsort(maps, count, sizeof(*maps), compare_map_addresses);
-        draw_text_row(1, "Pothik - World Tree");
+        draw_text_row(1, "Voboghure - World Tree");
         draw_text_row(3, "Map addresses show how each place branches from the root.");
         for (size_t i = 0; i < count; i++) {
             int depth = 0;
@@ -481,7 +626,7 @@ static void draw_overlay(void)
         free(maps);
         draw_text_row(terminal_rows - 1, "Esc or /close to return to the map.");
     } else {
-        draw_text_row(1, "Pothik - Commands");
+        draw_text_row(1, "Voboghure - Commands");
         draw_text_row(3, "/inventory  View the items you have collected");
         draw_text_row(4, "/tree       View connected maps in a branching tree");
         draw_text_row(5, "/help       Show this command list");
@@ -491,10 +636,13 @@ static void draw_overlay(void)
         draw_text_row(9, "Breaks one adjacent fragile wall; solid walls hold.");
         draw_text_row(10, "Fragile walls guard collectible side paths.");
         draw_text_row(11, "/MIRROR    Turn a discovered mirror maze around");
-        draw_text_row(12, "/ECHO      Speak after finding the Echo rune; follow its route");
+        draw_text_row(12, "/ECHO      Start the trial; follow the clue backward");
         draw_text_row(13, "/TIDE      Shift marked terrain after finding the Tide rune");
         draw_text_row(14, "/WEIGH place  Set the carried bell on the marked scale");
         draw_text_row(15, "A placed item stays on the scale, outside your inventory.");
+        draw_text_row(16, "/wander  Take a local, interruptible random walk");
+        draw_text_row(17, "+/- zoom in or out; 0 resets to normal view");
+        draw_text_row(18, "Paths remember; hidden rewards await curious wanderers.");
         draw_text_row(terminal_rows - 1, "Esc or /close to return to the map.");
     }
 
@@ -508,7 +656,7 @@ static void draw_overlay(void)
 static void draw_full(void)
 {
     printf("\033[H\033[2J");
-    map_left_column = (terminal_columns - current_map->width) / 2 + 1;
+    update_viewport();
     if (overlay != OVERLAY_NONE) {
         draw_overlay();
         return;
@@ -519,8 +667,10 @@ static void draw_full(void)
     }
 
     draw_hud();
-    for (int y = 0; y < current_map->height; y++) {
-        for (int x = 0; x < current_map->width; x++) {
+    for (int y = viewport_top;
+         y < viewport_top + viewport_height; y++) {
+        for (int x = viewport_left;
+             x < viewport_left + viewport_width; x++) {
             draw_cell(x, y);
         }
     }
@@ -625,17 +775,28 @@ static int open_route_to(int target_x, int target_y)
 
 static int reverse_layout(void)
 {
-    char original[MAP_HEIGHT_MAX][MAP_WIDTH_MAX];
+    char previous[MAP_HEIGHT_MAX][MAP_WIDTH_MAX];
     int original_gate_open = current_map->gate_open;
+    int target_reversed = !current_map->layout_reversed;
 
     if (!current_map->rune_found) {
         return -1;
     }
-    memcpy(original, current_map->tiles, sizeof(original));
-    for (int y = 1; y < current_map->height - 1; y++) {
-        for (int x = 1; x < current_map->width - 1; x++) {
-            current_map->tiles[y][x] =
-                current_map->tiles[y][x] == ' ' ? '#' : ' ';
+    memcpy(previous, current_map->tiles, sizeof(previous));
+    if (!current_map->layout_original_valid) {
+        memcpy(current_map->layout_original_tiles, current_map->tiles,
+               sizeof(current_map->layout_original_tiles));
+        current_map->layout_original_valid = 1;
+    }
+
+    memcpy(current_map->tiles, current_map->layout_original_tiles,
+           sizeof(current_map->tiles));
+    if (target_reversed) {
+        for (int y = 1; y < current_map->height - 1; y++) {
+            for (int x = 1; x < current_map->width - 1; x++) {
+                current_map->tiles[y][x] =
+                    current_map->tiles[y][x] == ' ' ? '#' : ' ';
+            }
         }
     }
     current_map->tiles[current_map->player_y][current_map->player_x] = ' ';
@@ -653,7 +814,7 @@ static int reverse_layout(void)
     }
     current_map->gate_open = 1;
 
-    for (int i = 0; i < current_map->portal_count; i++) {
+    for (int i = 0; target_reversed && i < current_map->portal_count; i++) {
         int target_x;
         int target_y;
         MapPortal *portal = &current_map->portals[i];
@@ -675,21 +836,30 @@ static int reverse_layout(void)
             target_y = portal->offset;
             break;
         default:
-            memcpy(current_map->tiles, original, sizeof(original));
+            memcpy(current_map->tiles, previous, sizeof(previous));
             current_map->gate_open = original_gate_open;
             return -1;
         }
         if (open_route_to(target_x, target_y) == -1) {
-            memcpy(current_map->tiles, original, sizeof(original));
+            memcpy(current_map->tiles, previous, sizeof(previous));
             current_map->gate_open = original_gate_open;
             return -1;
         }
     }
-    for (int i = 0; i < current_map->item_count; i++) {
+    for (int i = 0; target_reversed && i < current_map->item_count; i++) {
         MapItem *item = &current_map->items[i];
         if (!item->collected &&
             open_route_to(item->x, item->y) == -1) {
-            memcpy(current_map->tiles, original, sizeof(original));
+            memcpy(current_map->tiles, previous, sizeof(previous));
+            current_map->gate_open = original_gate_open;
+            return -1;
+        }
+    }
+    for (int i = 0; target_reversed && i < current_map->secret_count; i++) {
+        MapSecret *secret = &current_map->secrets[i];
+        if (!secret->discovered &&
+            open_route_to(secret->x, secret->y) == -1) {
+            memcpy(current_map->tiles, previous, sizeof(previous));
             current_map->gate_open = original_gate_open;
             return -1;
         }
@@ -785,6 +955,10 @@ static void cast_rasengan(const char *arguments)
         snprintf(message, sizeof(message), "There is no wall in that direction.");
     } else if (current_map->tiles[y][x] == 'w') {
         current_map->tiles[y][x] = ' ';
+        if (current_map->layout_original_valid &&
+            !current_map->layout_reversed) {
+            current_map->layout_original_tiles[y][x] = ' ';
+        }
         snprintf(message, sizeof(message),
                  "Rasengan breaks the fragile wall. A new path opens.");
         draw_cell(x, y);
@@ -819,6 +993,11 @@ static void submit_command(void)
         }
     } else if (command_equals(command_buffer, "help")) {
         overlay = OVERLAY_HELP;
+    } else if (command_equals(command_buffer, "wander")) {
+        overlay = OVERLAY_NONE;
+        wander_active = 1;
+        snprintf(message, sizeof(message),
+                 "Wander begins. Press any key to take control.");
     } else if (command_equals(command_buffer, "close")) {
         overlay = OVERLAY_NONE;
         snprintf(message, sizeof(message), "Back to exploring.");
@@ -846,6 +1025,43 @@ static void begin_command_entry(void)
     command_entry = 1;
     command_length = 0;
     command_buffer[0] = '\0';
+}
+
+static int discover_secrets(GameMap *map, int x, int y)
+{
+    int found = 0;
+
+    for (int i = 0; i < map->secret_count; i++) {
+        MapSecret *secret = &map->secrets[i];
+        int distance = abs(secret->x - x) + abs(secret->y - y);
+        int triggered = secret->mode == SECRET_TOUCH
+                            ? distance == 0
+                            : secret->mode == SECRET_NEAR
+                                  ? distance <= 1
+                                  : distance == 0 &&
+                                        map->trail[y][x] >=
+                                            secret->visits_required;
+        if (secret->discovered || !triggered) {
+            continue;
+        }
+        secret->discovered = 1;
+        snprintf(message, sizeof(message), "%s", secret->description);
+        found = 1;
+    }
+    return found;
+}
+
+static int save_progress(void)
+{
+    char error[256];
+
+    if (save_write(VOBOGHURE_SAVE_FILE, current_map, error, sizeof(error)) == -1) {
+        snprintf(message, sizeof(message), "Save failed: %.*s",
+                 (int)sizeof(message) - 14, error);
+        fprintf(stderr, "%s\n", message);
+        return -1;
+    }
+    return 0;
 }
 
 static int move_player(char key)
@@ -896,19 +1112,28 @@ static int move_player(char key)
                      (int)sizeof(message) - 1, error);
             return 0;
         }
+        map_record_visit(current_map, next_x, next_y);
         runes_on_map_exit(current_map);
         current_map = destination;
+        map_record_visit(current_map, current_map->player_x,
+                         current_map->player_y);
         snprintf(message, sizeof(message), "You arrive at %s.", current_map->title);
+        (void)discover_secrets(current_map, current_map->player_x,
+                               current_map->player_y);
         return 1;
     }
 
     int old_x = current_map->player_x;
     int old_y = current_map->player_y;
+    int old_viewport_left = viewport_left;
+    int old_viewport_top = viewport_top;
     int had_rune = current_map->rune_found;
     int echo_route_was_open = current_map->echo_route_open;
 
     current_map->player_x = next_x;
     current_map->player_y = next_y;
+    map_record_visit(current_map, next_x, next_y);
+    update_viewport();
     snprintf(message, sizeof(message), " ");
     for (int i = 0; i < current_map->item_count; i++) {
         MapItem *item = &current_map->items[i];
@@ -930,7 +1155,8 @@ static int move_player(char key)
             break;
         case RUNE_TYPE_ECHO:
             snprintf(message, sizeof(message),
-                     "The ECHO rune is yours. Speak /ECHO, then follow the backward route.");
+                     "ECHO is yours. Use /ECHO, then trace the nearby clue "
+                     "backward with movement.");
             break;
         case RUNE_TYPE_TIDE:
             snprintf(message, sizeof(message),
@@ -948,6 +1174,11 @@ static int move_player(char key)
         }
     }
     runes_after_move(current_map, dx, dy, message, sizeof(message));
+    (void)discover_secrets(current_map, next_x, next_y);
+    if (old_viewport_left != viewport_left ||
+        old_viewport_top != viewport_top) {
+        return MOVE_VIEWPORT_CHANGED;
+    }
     if (!echo_route_was_open && current_map->echo_route_open) {
         draw_cell(current_map->echo_route_x, current_map->echo_route_y);
     }
@@ -955,7 +1186,7 @@ static int move_player(char key)
         draw_cell(old_x, old_y);
         draw_cell(next_x, next_y);
     }
-    return 0;
+    return MOVE_STEP_COMPLETED;
 }
 
 static void handle_command_byte(unsigned char byte, int *escape_state)
@@ -985,15 +1216,38 @@ static void handle_command_byte(unsigned char byte, int *escape_state)
     }
 }
 
+static void stop_wander_on_input(void)
+{
+    if (wander_active) {
+        wander_active = 0;
+        snprintf(message, sizeof(message),
+                 "Wander stopped. You are in control.");
+    }
+}
+
 int main(void)
 {
     char error[256];
     int escape_state = 0;
 
-    current_map = map_load("0", error, sizeof(error));
+    int loaded = save_load(VOBOGHURE_SAVE_FILE, &current_map,
+                           error, sizeof(error));
+    if (loaded == -1) {
+        fprintf(stderr, "%s\n", error);
+        map_free_all();
+        return EXIT_FAILURE;
+    }
+    if (loaded == 0) {
+        current_map = map_load("0", error, sizeof(error));
+    }
     if (current_map == NULL) {
         fprintf(stderr, "%s\n", error);
+        map_free_all();
         return EXIT_FAILURE;
+    }
+    if (current_map->trail[current_map->player_y][current_map->player_x] == 0) {
+        map_record_visit(current_map, current_map->player_x,
+                         current_map->player_y);
     }
     if (configure_terminal() == -1 || install_signal_handlers() == -1) {
         map_free_all();
@@ -1004,11 +1258,14 @@ int main(void)
         return EXIT_FAILURE;
     }
     resize_pending = 0;
+    srand((unsigned)time(NULL) ^ (unsigned)getpid());
     draw_full();
 
     while (running) {
         struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
-        int ready = poll(&input, 1, escape_state == 1 ? 50 : 250);
+        int timeout = wander_active ? WANDER_INTERVAL_MS
+                                    : (escape_state == 1 ? 50 : 250);
+        int ready = poll(&input, 1, timeout);
         if (ready == -1 && errno != EINTR) {
             perror("poll");
             map_free_all();
@@ -1032,6 +1289,20 @@ int main(void)
         if (ready == -1) {
             continue;
         }
+        if (ready == 0 && wander_active) {
+            static const char directions[] = { 'w', 'd', 's', 'a' };
+            int changed_map = move_player(directions[rand() % 4]);
+            if (changed_map == MOVE_MAP_CHANGED ||
+                changed_map == MOVE_VIEWPORT_CHANGED) {
+                draw_full();
+            } else {
+                draw_hud();
+            }
+            if (changed_map != MOVE_BLOCKED && save_progress() == -1) {
+                draw_full();
+            }
+            continue;
+        }
         if (input.revents & (POLLERR | POLLHUP | POLLNVAL)) {
             break;
         }
@@ -1049,11 +1320,16 @@ int main(void)
             map_free_all();
             return EXIT_FAILURE;
         }
+        int save_requested = 0;
         for (ssize_t i = 0; i < count; i++) {
             unsigned char byte = bytes[i];
             int changed_map = 0;
 
+            stop_wander_on_input();
             if (command_entry) {
+                if (byte == '\r' || byte == '\n') {
+                    save_requested = 1;
+                }
                 handle_command_byte(byte, &escape_state);
                 if (command_entry) {
                     draw_command_prompt();
@@ -1075,6 +1351,7 @@ int main(void)
                     case 'D': changed_map = move_player('a'); break;
                     default: break;
                     }
+                    save_requested = changed_map != MOVE_BLOCKED;
                 }
                 escape_state = 0;
             } else if (byte == '\033') {
@@ -1082,21 +1359,53 @@ int main(void)
             } else if (byte == '/') {
                 begin_command_entry();
                 draw_command_prompt();
+            } else if (overlay == OVERLAY_NONE &&
+                       (byte == '+' || byte == '=')) {
+                if (zoom_scale < ZOOM_LEVEL_MAX) {
+                    zoom_scale++;
+                    viewport_map = NULL;
+                    snprintf(message, sizeof(message), "Zoom: %dx.", zoom_scale);
+                    draw_full();
+                }
+            } else if (overlay == OVERLAY_NONE && byte == '-') {
+                if (zoom_scale > 1) {
+                    zoom_scale--;
+                    viewport_map = NULL;
+                    snprintf(message, sizeof(message), "Zoom: %dx.", zoom_scale);
+                    draw_full();
+                }
+            } else if (overlay == OVERLAY_NONE && byte == '0') {
+                if (zoom_scale != 1) {
+                    zoom_scale = 1;
+                    viewport_map = NULL;
+                    snprintf(message, sizeof(message), "Zoom reset.");
+                    draw_full();
+                }
             } else if (byte == 'q' || byte == 'Q') {
+                save_requested = 1;
                 running = 0;
                 break;
             } else if (overlay == OVERLAY_NONE) {
                 changed_map = move_player((char)byte);
+                if (byte == 'w' || byte == 'W' || byte == 'a' || byte == 'A' ||
+                    byte == 's' || byte == 'S' || byte == 'd' || byte == 'D') {
+                    save_requested = changed_map != MOVE_BLOCKED;
+                }
             }
 
-            if (changed_map) {
+            if (changed_map == MOVE_MAP_CHANGED ||
+                changed_map == MOVE_VIEWPORT_CHANGED) {
                 draw_full();
             } else {
                 draw_hud();
             }
         }
+        if (save_requested && save_progress() == -1) {
+            draw_full();
+        }
     }
 
+    (void)save_progress();
     map_free_all();
     return EXIT_SUCCESS;
 }

@@ -2,9 +2,11 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static GameMap *map_cache;
 
@@ -53,6 +55,20 @@ static int parse_rune_type(const char *name, RuneType *type)
         *type = RUNE_TYPE_TIDE;
     } else if (strcmp(name, "WEIGH") == 0) {
         *type = RUNE_TYPE_WEIGH;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static int parse_secret_mode(const char *name, SecretMode *mode)
+{
+    if (strcmp(name, "touch") == 0) {
+        *mode = SECRET_TOUCH;
+    } else if (strcmp(name, "near") == 0) {
+        *mode = SECRET_NEAR;
+    } else if (strcmp(name, "revisit") == 0) {
+        *mode = SECRET_REVISIT;
     } else {
         return 0;
     }
@@ -136,7 +152,8 @@ static int load_file(GameMap *map, const char *requested_address,
         return -1;
     }
     strip_newline(line);
-    if (strcmp(line, "POTHIK_MAP 1") != 0) {
+    if (strcmp(line, "VOBOGHURE_MAP 1") != 0 &&
+        strcmp(line, "POTHIK_MAP 1") != 0) {
         set_error(error, error_size, "Unsupported map format: %s", path);
         fclose(file);
         return -1;
@@ -270,6 +287,37 @@ static int load_file(GameMap *map, const char *requested_address,
             item->glyph = glyph;
             (void)snprintf(item->description, sizeof(item->description),
                            "%s", description);
+        } else if (strncmp(line, "secret ", 7) == 0) {
+            MapSecret *secret;
+            char mode_name[16];
+            char glyph;
+            int visits_required;
+            int x;
+            int y;
+            char description[96];
+            SecretMode mode;
+
+            if (map->secret_count >= MAP_SECRET_MAX ||
+                sscanf(line, "secret %d %d %15s %d %c %95[^\n]",
+                       &x, &y, mode_name, &visits_required,
+                       &glyph, description) != 6 ||
+                !parse_secret_mode(mode_name, &mode) ||
+                visits_required < 0 || visits_required > UCHAR_MAX ||
+                (mode == SECRET_REVISIT && visits_required < 2) ||
+                (mode != SECRET_REVISIT && visits_required != 0)) {
+                set_error(error, error_size, "Invalid hidden reward in %s",
+                          path);
+                fclose(file);
+                return -1;
+            }
+            secret = &map->secrets[map->secret_count++];
+            secret->x = x;
+            secret->y = y;
+            secret->mode = mode;
+            secret->visits_required = visits_required;
+            secret->glyph = glyph;
+            (void)snprintf(secret->description, sizeof(secret->description),
+                           "%s", description);
         } else if (line[0] != '\0') {
             set_error(error, error_size, "Unknown map field in %s", path);
             fclose(file);
@@ -379,6 +427,46 @@ static int load_file(GameMap *map, const char *requested_address,
             return -1;
         }
     }
+    for (int i = 0; i < map->secret_count; i++) {
+        MapSecret *secret = &map->secrets[i];
+        if (!is_open_tile(map, secret->x, secret->y)) {
+            set_error(error, error_size, "Hidden reward is blocked in %s", path);
+            return -1;
+        }
+        if ((secret->x == map->spawn_x && secret->y == map->spawn_y) ||
+            (secret->x == map->rune_x && secret->y == map->rune_y) ||
+            (secret->x == map->gate_x && secret->y == map->gate_y)) {
+            set_error(error, error_size,
+                      "Hidden reward overlaps map feature in %s", path);
+            return -1;
+        }
+        for (int j = 0; j < i; j++) {
+            if (map->secrets[j].x == secret->x &&
+                map->secrets[j].y == secret->y) {
+                set_error(error, error_size,
+                          "Duplicate hidden reward in %s", path);
+                return -1;
+            }
+        }
+        for (int j = 0; j < map->item_count; j++) {
+            if (map->items[j].x == secret->x &&
+                map->items[j].y == secret->y) {
+                set_error(error, error_size,
+                          "Hidden reward overlaps item in %s", path);
+                return -1;
+            }
+        }
+        for (int j = 0; j < map->portal_count; j++) {
+            int x;
+            int y;
+            if (portal_coordinates(map, &map->portals[j], &x, &y) &&
+                x == secret->x && y == secret->y) {
+                set_error(error, error_size,
+                          "Hidden reward overlaps portal in %s", path);
+                return -1;
+            }
+        }
+    }
     for (int i = 0; i < map->portal_count; i++) {
         int x;
         int y;
@@ -461,6 +549,9 @@ int map_load_network(const char *address, char *error, size_t error_size)
             return 0;
         }
         for (int i = 0; i < pending->portal_count; i++) {
+            if (!map_portal_target_exists(pending, i)) {
+                continue;
+            }
             if (map_load(pending->portals[i].target, error, error_size) == NULL) {
                 return -1;
             }
@@ -476,6 +567,26 @@ size_t map_cached_count(void)
         count++;
     }
     return count;
+}
+
+void map_record_visit(GameMap *map, int x, int y)
+{
+    if (map != NULL && x >= 0 && x < map->width &&
+        y >= 0 && y < map->height && map->trail[y][x] < UCHAR_MAX) {
+        map->trail[y][x]++;
+    }
+}
+
+int map_portal_target_exists(const GameMap *map, int index)
+{
+    char path[MAP_ADDRESS_MAX + 16];
+
+    if (map == NULL || index < 0 || index >= map->portal_count ||
+        snprintf(path, sizeof(path), "maps/%s.map",
+                 map->portals[index].target) >= (int)sizeof(path)) {
+        return 0;
+    }
+    return access(path, F_OK) == 0;
 }
 
 GameMap *map_cached_at(size_t index)
@@ -543,6 +654,12 @@ int map_follow_portal(GameMap *source, int portal_index, GameMap **target,
         return -1;
     }
     MapPortal *portal = &source->portals[portal_index];
+    if (!map_portal_target_exists(source, portal_index)) {
+        set_error(error, error_size,
+                  "No map is attached to opening %s",
+                  portal->target);
+        return -1;
+    }
     GameMap *destination = map_load(portal->target, error, error_size);
     if (destination == NULL) {
         return -1;
