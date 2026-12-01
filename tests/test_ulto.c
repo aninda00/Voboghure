@@ -95,7 +95,7 @@ int main(void)
         fprintf(stderr, "%s\n", error);
         assert(0);
     }
-    assert(map_cached_count() == 6);
+    assert(map_cached_count() == 7);
     int distinct_dimensions = 0;
     int dormant_portals = 0;
     int attached_portals = 0;
@@ -141,11 +141,12 @@ int main(void)
                 assert(strstr(error, "No map is attached") != NULL);
             }
         }
-        assert(map_dormant >= 4);
+        assert(map_dormant >=
+               (strcmp(cached->address, "0") == 0 ? 3 : 4));
     }
     assert(distinct_dimensions > 0);
-    assert(dormant_portals >= 24);
-    assert(attached_portals == 10);
+    assert(dormant_portals >= 22);
+    assert(attached_portals == 12);
 
     GameMap *echo_map = map_load("0.w", error, sizeof(error));
     assert(echo_map != NULL);

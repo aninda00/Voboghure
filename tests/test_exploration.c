@@ -50,7 +50,9 @@ int main(void)
     GameMap *meridian = map_load("0.n.e", error, sizeof(error));
     assert(current_map != NULL && glass != NULL && meridian != NULL);
 
-    const char *addresses[] = { "0", "0.n", "0.e", "0.s", "0.w", "0.n.e" };
+    const char *addresses[] = {
+        "0", "0.n", "0.e", "0.s", "0.w", "0.n.e", "0.x1"
+    };
     for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
         GameMap *map = map_load(addresses[i], error, sizeof(error));
         assert(map != NULL && map->secret_count == 1);
